@@ -28,7 +28,8 @@ python3 scripts/video_processor.py "<视频链接>" --output-dir /tmp/video-summ
 参数说明：
 - 第一个参数：视频链接（必填）
 - `--output-dir`：输出目录（可选，默认自动创建临时目录）
-- `--model-size`：Whisper 模型大小（可选，默认 `large-v3`）
+- `--model-size`：Whisper 模型大小（可选，默认 `large-v3`，OOM 时自动回退到更小模型）
+- `--subs-only`：仅尝试字幕提取，不下载音频（用于快速检查是否有字幕）
 
 ### Step 3: 读取结果
 
@@ -38,6 +39,7 @@ python3 scripts/video_processor.py "<视频链接>" --output-dir /tmp/video-summ
 - `transcript.language`：检测到的语言
 - `screenshots`：截图文件路径列表
 - `duration_sec`：视频时长
+- `method`：使用的策略（`subtitles`=字幕路径, `audio`=音频转写路径）
 
 ### Step 4: 生成结构化总结
 
@@ -54,20 +56,20 @@ python3 scripts/video_processor.py "<视频链接>" --output-dir /tmp/video-summ
 （用一段话概括整个视频的核心内容，包括背景、主要人物/事件、核心观点等）
 
 **亮点汇总**
-• （亮点1：用一句话概括亮点，并在后面补充说明，类似于"[01:14] 这是具体内容"）
-• （亮点2）
-• （亮点3）
-• ...
+- （亮点1：用一句话概括亮点，并在后面补充说明，类似于"[01:14] 这是具体内容"）
+- （亮点2）
+- （亮点3）
+- ...
 
 **关键词**
 #关键词1 #关键词2 #关键词3 #关键词4 ...
 
 **分段视频总结**
 
-（00:00 - 📍 小标题）
+（00:00 - 小标题）
 （本小节的详细描述，2-4句话概括该时间段的内容）
 
-（下一个时间戳 - 📍 小标题）
+（下一个时间戳 - 小标题）
 （对应的描述）
 
 ...
@@ -93,13 +95,39 @@ python3 scripts/video_processor.py "<视频链接>" --output-dir /tmp/video-summ
 
 如发现任何问题，必须在最终输出前修正。目标：总结准确率达到 **95% 以上**。
 
+## YouTube 专用说明
+
+### 多策略回退链（自动执行）
+
+针对 YouTube 的反爬机制（SABR streaming），脚本会自动按以下顺序尝试：
+
+1. **字幕提取 (fast path)** — 优先通过 yt-dlp 或 youtubetranscript.com API 获取自动字幕。不需要下载音频，速度快，适合有字幕的视频
+2. **Android 客户端模式** — 使用 `player_client=android` 绕过 SABR 流保护（通常最有效）
+3. **iOS 客户端模式** — 备用方案，iOS 客户端可能获取到不同的流
+4. **InnerTube API 直连** — 跳过网页抓取，直接使用 YouTube API
+5. **浏览器 Cookies** — 自动从 Chrome/Safari/Firefox 读取登录态
+6. **默认方式** — 原始 yt-dlp 方式
+
+如果字幕策略成功，则输出中 `method` 为 `"subtitles"`。字幕的逐字稿准确率取决于 YouTube 自动字幕质量，但如果视频是中文则通常很好。
+
+### 如果所有策略失败
+
+如果脚本输出 error 表示所有策略均失败，可能原因：
+- 视频是私密/已删除
+- 视频受年龄限制（需要登录）
+- YouTube 已更新反爬机制
+
+可以尝试让用户提供 cookies.txt 文件手动指定。
+
 ## 注意事项
 
 - 视频可能较长，处理需要时间，告知用户等待
 - 如果下载失败，尝试 URL 格式是否正确（排除多余字符）
 - B站短链接（b23.tv）和 YouTube 短链接（youtu.be）均支持
-- 如果 Whisper 模型过大导致内存不足，可以回退到 `medium` 模型
+- 如果 Whisper 模型过大导致内存不足，脚本会自动回退到 `medium` → `small` → `base` → `tiny`
 - 处理完成后清理临时文件（可选）
 - **亮点汇总**中的时间戳格式为 `[MM:SS]`，使用 `transcript.segments` 中的时间戳定位关键引用位置
 - **分段视频总结**中的时间戳起始为 `00:00`，使用 `transcript.segments` 的时间戳划分章节段落（通常每3-5分钟一段），每段配一个概括性小标题
 - 输出中**不要使用 emoji**（标题、摘要、亮点、章节标题均不包含 emoji）
+- 如果 `method` 为 `subtitles`，说明使用的是 YouTube 自动字幕，逐字稿质量取决于字幕质量
+- 如果 `method` 为 `audio`，说明使用的是 Whisper 语音转写，准确率更高
