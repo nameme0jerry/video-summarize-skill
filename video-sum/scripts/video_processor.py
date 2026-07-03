@@ -73,11 +73,44 @@ SUPPORTED_PLATFORMS = ("bilibili", "douyin", "youtube")
 def detect_platform(url: str) -> str:
     if re.search(r'(bilibili\.com|b23\.tv)', url, re.I):
         return 'bilibili'
-    if re.search(r'(douyin\.com|iesdouyin\.com)', url, re.I):
+    if re.search(r'(douyin\.com|iesdouyin\.com|v\.douyin\.com)', url, re.I):
         return 'douyin'
     if re.search(r'(youtube\.com|youtu\.be)', url, re.I):
         return 'youtube'
     return 'other'
+
+
+def resolve_douyin_shortlink(url: str) -> str:
+    """Resolve v.douyin.com short links to full douyin.com URLs."""
+    if 'v.douyin.com' not in url:
+        return url
+    try:
+        req = urllib.request.Request(url, method='HEAD')
+        req.add_header('User-Agent', 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) '
+                       'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1')
+        resp = urllib.request.urlopen(req, timeout=15)
+        resolved = resp.url
+        if 'douyin.com' in resolved:
+            return resolved
+    except Exception:
+        pass
+    # Fallback: try GET with redirect following
+    try:
+        req = urllib.request.Request(url)
+        req.add_header('User-Agent', 'Mozilla/5.0')
+        resp = urllib.request.urlopen(req, timeout=15)
+        resolved = resp.url
+        if 'douyin.com' in resolved:
+            return resolved
+    except Exception:
+        pass
+    return url
+
+
+def extract_douyin_video_id(url: str) -> Optional[str]:
+    """Extract video ID from a Douyin URL."""
+    m = re.search(r'/video/(\d+)', url)
+    return m.group(1) if m else None
 
 
 def extract_youtube_id(url: str) -> Optional[str]:
@@ -355,6 +388,179 @@ def strategy_audio_default(url: str, output_dir: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# Douyin-specific strategies
+# ---------------------------------------------------------------------------
+
+def strategy_douyin_ytdlp(url: str, output_dir: str) -> Optional[str]:
+    """Try yt-dlp directly for Douyin (may work with recent yt-dlp versions)."""
+    return _ytdlp_audio(url, output_dir, timeout=120)
+
+
+def strategy_douyin_cookies(url: str, output_dir: str) -> Optional[str]:
+    """Try yt-dlp with Chrome cookies for Douyin."""
+    for browser in ["chrome", "safari", "firefox", "brave", "edge"]:
+        try:
+            path = _ytdlp_audio(url, output_dir, extra_args=[
+                "--cookies-from-browser", browser,
+            ], timeout=180)
+            if path:
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def strategy_douyin_playwright(url: str, output_dir: str) -> Optional[str]:
+    """Download Douyin video using Playwright browser automation.
+
+    Opens the Douyin page in a headless browser, intercepts the video
+    network request, downloads the video, then extracts audio with ffmpeg.
+    This is the most reliable method but slowest.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    video_id = extract_douyin_video_id(url)
+    # Ensure URL is in full format
+    if video_id and 'www.douyin.com/video/' not in url:
+        page_url = f'https://www.douyin.com/video/{video_id}'
+    else:
+        page_url = url
+
+    video_path = os.path.join(output_dir, f'douyin_{video_id or "video"}.mp4')
+    audio_path = os.path.join(output_dir, f'douyin_{video_id or "video"}.mp3')
+
+    captured_urls = []
+
+    def _handle_response(response):
+        """Capture video stream URLs from network responses."""
+        url_str = response.url
+        if any(marker in url_str for marker in [
+            'douyinvod.com', 'ixigua.com', 'bytevcloudcdn.com',
+            'mime_type=video_mp4', 'video/tos/',
+        ]):
+            content_type = response.headers.get('content-type', '')
+            if 'video' in content_type or 'octet-stream' in content_type or 'mime_type=video' in url_str:
+                captured_urls.append(url_str)
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(
+                user_agent='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                           'AppleWebKit/537.36 (KHTML, like Gecko) '
+                           'Chrome/120.0.0.0 Safari/537.36',
+                viewport={'width': 1280, 'height': 720},
+            )
+
+            # Try to load Chrome cookies for authentication
+            try:
+                import sqlite3
+                import shutil
+                cookie_db = os.path.expanduser(
+                    '~/Library/Application Support/Google/Chrome/Default/Cookies'
+                )
+                if os.path.exists(cookie_db):
+                    tmp_db = os.path.join(output_dir, '_cookies_tmp.db')
+                    shutil.copy2(cookie_db, tmp_db)
+                    conn = sqlite3.connect(tmp_db)
+                    cursor = conn.execute(
+                        "SELECT name, value, host_key, path FROM cookies "
+                        "WHERE host_key LIKE '%douyin%' LIMIT 50"
+                    )
+                    cookies = []
+                    for name, value, host, path in cursor:
+                        cookies.append({
+                            'name': name, 'value': value,
+                            'domain': host, 'path': path or '/',
+                        })
+                    conn.close()
+                    os.remove(tmp_db)
+                    if cookies:
+                        context.add_cookies(cookies)
+            except Exception:
+                pass  # Cookie loading is best-effort
+
+            page = context.new_page()
+            page.on('response', _handle_response)
+
+            # Navigate and wait for video to start loading
+            page.goto(page_url, wait_until='domcontentloaded', timeout=30000)
+            page.wait_for_timeout(5000)  # Wait for video player to initialize
+
+            # Try clicking the play button if video hasn't started
+            try:
+                play_btn = page.locator('div[class*="play"], button[class*="play"]').first
+                if play_btn.is_visible(timeout=2000):
+                    play_btn.click()
+                    page.wait_for_timeout(3000)
+            except Exception:
+                pass
+
+            # Also try to extract video URL from page data (SSR rendered JSON)
+            try:
+                page_content = page.content()
+                m = re.search(r'"playAddr"\s*:\s*\[?\{[^}]*"src"\s*:\s*"([^"]+)"', page_content)
+                if m:
+                    video_url = m.group(1).replace('\\u002F', '/')
+                    if video_url not in captured_urls:
+                        captured_urls.insert(0, video_url)
+            except Exception:
+                pass
+
+            browser.close()
+    except Exception:
+        return None
+
+    if not captured_urls:
+        return None
+
+    # Download the video using the captured URL
+    for video_url in captured_urls[:3]:  # Try up to 3 URLs
+        try:
+            req = urllib.request.Request(video_url)
+            req.add_header('User-Agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                           'AppleWebKit/537.36 (KHTML, like Gecko) '
+                           'Chrome/120.0.0.0 Safari/537.36')
+            req.add_header('Referer', 'https://www.douyin.com/')
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                with open(video_path, 'wb') as f:
+                    while True:
+                        chunk = resp.read(8192)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+
+            if os.path.getsize(video_path) > 10000:  # At least 10KB
+                break
+            else:
+                os.remove(video_path)
+        except Exception:
+            if os.path.exists(video_path):
+                os.remove(video_path)
+            continue
+
+    if not os.path.exists(video_path) or os.path.getsize(video_path) < 10000:
+        return None
+
+    # Extract audio with ffmpeg
+    try:
+        run([
+            'ffmpeg', '-y', '-i', video_path,
+            '-vn', '-acodec', 'libmp3lame', '-ab', '128k', '-ar', '44100',
+            audio_path,
+        ], desc='Extract audio from Douyin video', timeout=120)
+        if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1000:
+            return audio_path
+    except Exception:
+        pass
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Thumbnail / Screenshots
 # ---------------------------------------------------------------------------
 
@@ -513,10 +719,61 @@ def process_youtube(url: str, output_dir: str, model_size: str) -> dict:
 # Bilibili / Douyin (original strategy)
 # ---------------------------------------------------------------------------
 
-def process_other(url: str, output_dir: str, model_size: str) -> dict:
-    """Bilibili / Douyin — download and transcribe."""
-    platform = detect_platform(url)
-    result = {"platform": platform, "url": url}
+def process_douyin(url: str, output_dir: str, model_size: str) -> dict:
+    """Process Douyin video with multi-strategy fallback chain."""
+    # Resolve short links first
+    resolved_url = resolve_douyin_shortlink(url)
+    video_id = extract_douyin_video_id(resolved_url)
+    result = {"platform": "douyin", "url": url}
+    if resolved_url != url:
+        result["resolved_url"] = resolved_url
+    if video_id:
+        result["video_id"] = video_id
+
+    issues = []
+
+    # Strategy 1: yt-dlp direct
+    audio_path = strategy_douyin_ytdlp(resolved_url, output_dir)
+    if not audio_path:
+        issues.append("yt-dlp_direct: failed")
+        # Strategy 2: yt-dlp with browser cookies
+        audio_path = strategy_douyin_cookies(resolved_url, output_dir)
+    if not audio_path:
+        issues.append("yt-dlp_cookies: failed")
+        # Strategy 3: Playwright browser automation
+        audio_path = strategy_douyin_playwright(resolved_url, output_dir)
+    if not audio_path:
+        issues.append("playwright: failed")
+
+    if not audio_path:
+        result["error"] = (
+            "Douyin download failed after trying all strategies.\n"
+            "Issues encountered:\n  - " + "\n  - ".join(issues) + "\n"
+            "Possible reasons:\n"
+            "  - Video may be private or deleted\n"
+            "  - Douyin anti-scraping may have changed\n"
+            "  - Try updating yt-dlp: pip3 install -U yt-dlp"
+        )
+        return result
+
+    duration = audio_duration_sec(audio_path)
+    transcript = transcribe(audio_path, model_size=model_size)
+    thumbnails = download_thumbnail(resolved_url, output_dir)
+
+    result.update({
+        "transcript": transcript,
+        "screenshots": thumbnails,
+        "duration_sec": duration or transcript["duration_sec"],
+        "audio_path": audio_path,
+        "audio_size": human_size(audio_path),
+        "method": "audio",
+    })
+    return result
+
+
+def process_bilibili(url: str, output_dir: str, model_size: str) -> dict:
+    """Process Bilibili video — download and transcribe."""
+    result = {"platform": "bilibili", "url": url}
 
     try:
         audio_path = _ytdlp_audio(url, output_dir)
@@ -540,6 +797,7 @@ def process_other(url: str, output_dir: str, model_size: str) -> dict:
         "duration_sec": duration or transcript["duration_sec"],
         "audio_path": audio_path,
         "audio_size": human_size(audio_path),
+        "method": "audio",
     })
     return result
 
@@ -555,8 +813,8 @@ def main():
     parser.add_argument("url", help="Video URL")
     parser.add_argument("--output-dir", default=None,
                         help="Working directory (default: temp dir)")
-    parser.add_argument("--model-size", default="large-v3",
-                        help="Whisper model size (default: large-v3, auto-fallback if OOM)")
+    parser.add_argument("--model-size", default="medium",
+                        help="Whisper model size (default: medium, auto-fallback if OOM. Use large-v3 for best quality with GPU)")
     parser.add_argument("--subs-only", action="store_true",
                         help="Only attempt subtitle extraction, skip audio download")
     args = parser.parse_args()
@@ -588,8 +846,10 @@ def main():
     try:
         if platform == "youtube":
             result = process_youtube(args.url, work_dir, args.model_size)
+        elif platform == "douyin":
+            result = process_douyin(args.url, work_dir, args.model_size)
         else:
-            result = process_other(args.url, work_dir, args.model_size)
+            result = process_bilibili(args.url, work_dir, args.model_size)
     except Exception as e:
         result = {"error": f"Unexpected error: {e}", "platform": platform, "url": args.url}
 

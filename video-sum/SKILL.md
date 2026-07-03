@@ -28,7 +28,7 @@ python3 scripts/video_processor.py "<视频链接>" --output-dir /tmp/video-summ
 参数说明：
 - 第一个参数：视频链接（必填）
 - `--output-dir`：输出目录（可选，默认自动创建临时目录）
-- `--model-size`：Whisper 模型大小（可选，默认 `large-v3`，OOM 时自动回退到更小模型）
+- `--model-size`：Whisper 模型大小（可选，默认 `medium`，OOM 时自动回退到更小模型。如有 GPU 可指定 `large-v3` 获取最佳质量）
 - `--subs-only`：仅尝试字幕提取，不下载音频（用于快速检查是否有字幕）
 
 ### Step 3: 读取结果
@@ -95,6 +95,31 @@ python3 scripts/video_processor.py "<视频链接>" --output-dir /tmp/video-summ
 
 如发现任何问题，必须在最终输出前修正。目标：总结准确率达到 **95% 以上**。
 
+### Step 6: 保存本地文档（必须执行）
+
+生成结构化总结并完成质量审核后，**必须将总结内容保存为本地 markdown 文件**：
+
+```bash
+# 默认保存到 ~/Desktop/claude skills/ 目录
+cat > ~/Desktop/claude\ skills/视频标题_日期.md << 'EOF'
+（粘贴完整总结内容）
+EOF
+```
+
+- **文件名格式**：`视频标题_YYYYMMDD.md` —— 提取视频标题中的关键内容作为文件名前缀
+- **保存路径**：`~/Desktop/claude skills/` 目录
+- **内容要求**：保存完整的结构化总结（标题、摘要、亮点、关键词、分段总结、完整逐字稿）
+- **保存后告知用户文件位置**
+
+## 严格约束
+
+> **以下约束必须严格遵守，违反任何一条都会导致不必要的时间浪费。**
+
+- **禁止自行编写下载脚本**：如果 `video_processor.py` 下载失败，直接报告错误并给出排查建议。**不要**自行尝试用 curl、Playwright、或任何其他方式下载视频。所有下载策略已内置在 `video_processor.py` 中（包括 yt-dlp、cookies、Playwright 回退链）。
+- **禁止安装新工具**：不要尝试 `brew install`、`pip install`、或创建 venv 来安装新的下载工具。如果依赖缺失，告知用户参考 `references/setup-guide.md` 手动安装。
+- **单次执行原则**：Step 2 只运行**一次** `video_processor.py`，脚本内部已包含所有回退策略。不要因为脚本失败就重复运行或尝试其他方法。
+- **不要修改临时脚本**：不要修改或重写 `video_processor.py` 来尝试修复下载问题。
+
 ## YouTube 专用说明
 
 ### 多策略回退链（自动执行）
@@ -110,21 +135,32 @@ python3 scripts/video_processor.py "<视频链接>" --output-dir /tmp/video-summ
 
 如果字幕策略成功，则输出中 `method` 为 `"subtitles"`。字幕的逐字稿准确率取决于 YouTube 自动字幕质量，但如果视频是中文则通常很好。
 
+## 抖音专用说明
+
+### 多策略回退链（自动执行）
+
+脚本会自动处理抖音短链接（`v.douyin.com`）并按以下顺序尝试下载：
+
+1. **yt-dlp 直接下载** — 最快，但可能因反爬失败
+2. **yt-dlp + 浏览器 Cookies** — 利用本地浏览器的登录态
+3. **Playwright 浏览器自动化** — 最可靠，通过浏览器打开页面并拦截视频请求
+
 ### 如果所有策略失败
 
 如果脚本输出 error 表示所有策略均失败，可能原因：
 - 视频是私密/已删除
-- 视频受年龄限制（需要登录）
-- YouTube 已更新反爬机制
+- 抖音反爬机制已更新
+- 需要更新 yt-dlp：`pip3 install -U yt-dlp`
+- Playwright 未安装：参考 `references/setup-guide.md`
 
-可以尝试让用户提供 cookies.txt 文件手动指定。
+**直接报告错误给用户，不要自行尝试其他下载方法。**
 
 ## 注意事项
 
 - 视频可能较长，处理需要时间，告知用户等待
 - 如果下载失败，尝试 URL 格式是否正确（排除多余字符）
-- B站短链接（b23.tv）和 YouTube 短链接（youtu.be）均支持
-- 如果 Whisper 模型过大导致内存不足，脚本会自动回退到 `medium` → `small` → `base` → `tiny`
+- B站短链接（b23.tv）、抖音短链接（v.douyin.com）和 YouTube 短链接（youtu.be）均支持
+- 如果 Whisper 模型过大导致内存不足，脚本会自动回退到 `small` → `base` → `tiny`
 - 处理完成后清理临时文件（可选）
 - **亮点汇总**中的时间戳格式为 `[MM:SS]`，使用 `transcript.segments` 中的时间戳定位关键引用位置
 - **分段视频总结**中的时间戳起始为 `00:00`，使用 `transcript.segments` 的时间戳划分章节段落（通常每3-5分钟一段），每段配一个概括性小标题
